@@ -174,7 +174,7 @@ impl Source {
                 .iter()
                 .enumerate()
                 .any(|(i, m)| mounts[..i].iter().any(|prev| prev.volume_id == m.volume_id))
-            || offer.location.id.is_empty()
+            || (offer.location.id.is_empty() && !mounts.is_empty())
             || offer.location.availability == Stock::None
         {
             return Err(Error::Conflict);
@@ -183,10 +183,13 @@ impl Source {
             "name":format!("{}-migrated",plan.name),
             "image":self.image, "args":self.args,"disk":self.disk,"ports":self.ports,
             "gpu":{"id":offer.id,"count":offer.count},
-            "cloud":offer.cloud.code(),"dataCenterIds":[offer.location.id],
+            "cloud":offer.cloud.code(),
             "mounts":{},
             "globalNetworking":self.global_networking["enabled"].as_bool().unwrap_or(false),
         });
+        if !offer.location.id.is_empty() {
+            body["dataCenterIds"] = json!([offer.location.id]);
+        }
         if !mounts.is_empty() {
             body["mounts"]["network"] = json!(mounts);
         }
@@ -284,7 +287,10 @@ impl Runpod {
     }
 
     pub async fn check_offer(&self, plan: &Plan, chosen: &Offer) -> Result<Option<Outcome>, Error> {
-        if chosen.location.id.is_empty() || chosen.hourly <= 0. || !chosen.hourly.is_finite() {
+        if (chosen.location.id.is_empty() && !plan.mounts.is_empty())
+            || chosen.hourly <= 0.
+            || !chosen.hourly.is_finite()
+        {
             return Err(Error::Conflict);
         }
         let offers = self.offers(plan.cloud, plan.gpu.count).await?;
@@ -365,10 +371,11 @@ impl Runpod {
                     id: offer.id.clone(),
                     count: offer.count,
                 })
-            || replacement
-                .location
-                .as_ref()
-                .is_some_and(|location| location != &offer.location.id)
+            || (!offer.location.id.is_empty()
+                && replacement
+                    .location
+                    .as_ref()
+                    .is_some_and(|location| location != &offer.location.id))
             || !plan.matches_storage(&replacement, mounts)
         {
             return Err(Error::UnknownOutcome.into());
@@ -457,6 +464,56 @@ mod tests {
                 assert_eq!(body["mounts"], mounts);
             }
         }
+    }
+
+    #[test]
+    fn explicit_empty_location_offer_without_network_volume_omits_data_center() {
+        for mounts in [
+            json!({}),
+            json!({"persistent":{"size":20,"path":"/workspace"}}),
+            json!({"global":[{"volumeId":"gsb_test","path":"/models"}]}),
+        ] {
+            let mut src = source_with(|v| v["dataCenterId"] = Value::Null);
+            src.pod.mounts = Some(serde_json::from_value(mounts.clone()).unwrap());
+            let snapshot = Snapshot {
+                pods: Ok(vec![src.pod.clone()]),
+                volumes: Err(Error::Forbidden),
+                balance: Ok(1.),
+            };
+            let plan = Plan::available(&src.pod, &snapshot).unwrap();
+            assert!(plan.location.is_empty());
+            assert!(!plan.automatic());
+            let mut offer = sample_offer(&plan);
+            offer.location.id.clear();
+            offer.location.name.clear();
+            offer.location.availability = Stock::Low;
+            let body = src.request(&plan, &offer, &[]).unwrap();
+            assert!(body.get("dataCenterIds").is_none());
+            assert_eq!(body["mounts"], mounts);
+        }
+    }
+
+    #[test]
+    fn network_volume_rejects_empty_destination_location() {
+        let src = source();
+        let plan = Plan::from_pod(&src.pod).unwrap();
+        assert!(!plan.mounts.is_empty());
+        let mut offer = sample_offer(&plan);
+        offer.location.id.clear();
+        offer.location.name.clear();
+        offer.location.availability = Stock::Low;
+        assert_eq!(
+            src.request(&plan, &offer, &plan.mounts),
+            Err(Error::Conflict)
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let runpod = Runpod::new(crate::vault::Secret::new("test-key".into())).unwrap();
+        assert_eq!(
+            runtime.block_on(runpod.check_offer(&plan, &offer)).err(),
+            Some(Error::Conflict)
+        );
     }
 
     #[test]
