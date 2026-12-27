@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Runpod profile catalog v1 (profiles list --json)",
+  "type": "object",
+  "required": ["protocol", "plugin", "active", "profiles"],
+  "properties": {
+    "protocol": { "const": 1 },
+    "plugin": { "type": "string", "minLength": 1 },
+    "active": { "type": ["string", "null"] },
+    "profiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "engine"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "engine": { "type": "string" },
+          "pod_name": { "type": ["string", "null"] },
+          "volume_name": { "type": ["string", "null"] },
+          "gpu": { "type": ["string", "null"] },
+          "location": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}
