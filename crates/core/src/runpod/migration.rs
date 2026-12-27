@@ -48,10 +48,18 @@ impl Plan {
             "COMMUNITY" => Cloud::Community,
             _ => return None,
         };
+        // A stopped pod may omit its data center. Explicit migration to a
+        // chosen offer does not need it when no network volume is attached;
+        // same-site automatic migration still requires a known location.
+        let location = pod
+            .location
+            .clone()
+            .filter(|v| !v.is_empty())
+            .or_else(|| mounts.network.is_empty().then(String::new))?;
         Some(Self {
             source: pod.id.clone(),
             name: pod.name.clone(),
-            location: pod.location.clone().filter(|v| !v.is_empty())?,
+            location,
             gpu: pod.gpu.clone()?,
             cloud,
             mounts: mounts.network.clone(),
@@ -108,7 +116,7 @@ impl Plan {
     }
 
     pub fn automatic(&self) -> bool {
-        self.storage_known && self.disk.is_none()
+        !self.location.is_empty() && self.storage_known && self.disk.is_none()
     }
 
     pub fn needs_s3(&self, offer: &Offer) -> bool {
@@ -403,7 +411,11 @@ mod tests {
     }
 
     fn source() -> Source {
-        serde_json::from_value(json!({
+        source_with(|_| {})
+    }
+
+    fn source_with(update: impl FnOnce(&mut Value)) -> Source {
+        let mut value = json!({
             "id":"source-1", "name":"training", "startedAt":"2026-12-25T11:00:00Z",
             "status":"EXITED", "actions":["start","terminate"], "cloud":"SECURE",
             "gpu":{"id":"A100","count":2}, "dataCenterId":"EU-RO-1", "cost":2.5,
@@ -411,7 +423,53 @@ mod tests {
             "image":"example/app:1", "args":"--port 8080", "ports":["8080/http"], "disk":30,
             "env":{"TEST":"fixture-value"}, "registry":null, "cudaVersion":"12.8",
             "globalNetworking":{"enabled":false},"restarts":{"policy":"ALWAYS","count":3,"lastExitCode":0,"terminateOnExit":false}
-        })).unwrap()
+        });
+        update(&mut value);
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn exited_pod_without_location_or_network_volume_can_be_moved_explicitly() {
+        for mounts in [
+            json!({}),
+            json!({"persistent":{"size":20,"path":"/workspace"}}),
+        ] {
+            let mut src = source_with(|v| v["dataCenterId"] = Value::Null);
+            assert_eq!(src.pod.status, "EXITED");
+            assert!(!src.pod.locked);
+            src.pod.mounts = Some(serde_json::from_value(mounts.clone()).unwrap());
+            let snapshot = Snapshot {
+                pods: Ok(vec![src.pod.clone()]),
+                volumes: Err(Error::Forbidden),
+                balance: Ok(1.),
+            };
+            let plan = Plan::available(&src.pod, &snapshot).unwrap();
+            assert!(plan.location.is_empty());
+            assert!(!plan.automatic());
+            for location in ["EU-RO-1", "US-KS-2"] {
+                let mut request = source_with(|v| v["dataCenterId"] = Value::Null);
+                request.pod.mounts = Some(serde_json::from_value(mounts.clone()).unwrap());
+                let mut offer = sample_offer(&plan);
+                offer.location.id = location.into();
+                offer.location.name = location.into();
+                let body = request.request(&plan, &offer, &[]).unwrap();
+                assert_eq!(body["dataCenterIds"], json!([location]));
+                assert_eq!(body["mounts"], mounts);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_location_with_network_volume_is_rejected() {
+        let src = source_with(|v| v["dataCenterId"] = Value::Null);
+        assert_eq!(src.pod.mounts.as_ref().unwrap().network.len(), 2);
+        let snapshot = Snapshot {
+            pods: Ok(vec![src.pod.clone()]),
+            volumes: Err(Error::Forbidden),
+            balance: Ok(1.),
+        };
+        assert!(Plan::from_pod(&src.pod).is_none());
+        assert!(Plan::available(&src.pod, &snapshot).is_none());
     }
 
     #[test]
