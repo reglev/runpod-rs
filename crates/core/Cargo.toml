@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 
 [dependencies]
+chrono = "0.4"
 dirs = "6"
 object_store = { version = "0.12", default-features = false, features = ["aws", "tls-webpki-roots"] }
 futures-util = "0.3"

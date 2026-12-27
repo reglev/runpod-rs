@@ -4,6 +4,7 @@ use super::{
     catalog::{Offer, Stock},
     check_status,
 };
+use chrono::{Duration, SecondsFormat, Utc};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -78,6 +79,25 @@ fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && !name.chars().any(char::is_control)
 }
 
+#[derive(Default)]
+pub(super) struct RequestExtras<'a> {
+    pub ports: Option<&'a [String]>,
+    pub stop_at: Option<&'a str>,
+}
+
+pub(super) fn stop_at_for_guard(
+    guard_hours: Option<u32>,
+) -> Result<Option<String>, super::start::Failure> {
+    match guard_hours {
+        None => Ok(None),
+        Some(hours) if (1..=8760).contains(&hours) => {
+            let stop = Utc::now() + Duration::hours(i64::from(hours));
+            Ok(Some(stop.to_rfc3339_opts(SecondsFormat::Secs, true)))
+        }
+        Some(_) => Err(Error::Rejected.into()),
+    }
+}
+
 impl Change {
     pub fn deletion_id(&self) -> Option<&str> {
         match self {
@@ -143,17 +163,26 @@ impl Change {
         }
     }
 
+    #[cfg(test)]
     fn request(&self) -> (Method, String, Option<Value>) {
+        self.request_with(&RequestExtras::default())
+    }
+
+    fn request_with(&self, extras: &RequestExtras<'_>) -> (Method, String, Option<Value>) {
         match self {
             Self::Pod {
                 id,
                 action: Action::Terminate,
             } => (Method::DELETE, format!("pods/{id}"), None),
-            Self::Pod { id, action } => (
-                Method::POST,
-                format!("pods/{id}/action"),
-                Some(json!({"action":action.code()})),
-            ),
+            Self::Pod { id, action } => {
+                let mut body = json!({"action":action.code()});
+                if *action == Action::Start
+                    && let Some(stop_at) = extras.stop_at
+                {
+                    body["stopAt"] = json!(stop_at);
+                }
+                (Method::POST, format!("pods/{id}/action"), Some(body))
+            }
             Self::RenamePod { id, name } => (
                 Method::PATCH,
                 format!("pods/{id}"),
@@ -176,6 +205,12 @@ impl Change {
                     body["startSsh"] = json!(true);
                 }
                 body[if *template { "templateId" } else { "image" }] = json!(image);
+                if let Some(ports) = extras.ports {
+                    body["ports"] = json!(ports);
+                }
+                if let Some(stop_at) = extras.stop_at {
+                    body["stopAt"] = json!(stop_at);
+                }
                 if let Some(id) = volume {
                     body["mounts"] = json!({"network":[{"volumeId":id,"path":"/workspace"}]});
                 }
@@ -209,10 +244,39 @@ impl Runpod {
         change: &Change,
         snapshot: &Snapshot,
     ) -> Result<Pod, super::start::Failure> {
+        self.deploy_with(change, snapshot, RequestExtras::default())
+            .await
+    }
+
+    pub async fn deploy_profile(
+        &self,
+        change: &Change,
+        snapshot: &Snapshot,
+        ports: &[String],
+        guard_hours: Option<u32>,
+    ) -> Result<Pod, super::start::Failure> {
+        let stop_at = stop_at_for_guard(guard_hours)?;
+        self.deploy_with(
+            change,
+            snapshot,
+            RequestExtras {
+                ports: Some(ports),
+                stop_at: stop_at.as_deref(),
+            },
+        )
+        .await
+    }
+
+    async fn deploy_with(
+        &self,
+        change: &Change,
+        snapshot: &Snapshot,
+        extras: RequestExtras<'_>,
+    ) -> Result<Pod, super::start::Failure> {
         if !matches!(change, Change::Deploy { .. }) {
             return Err(Error::Conflict.into());
         }
-        let response = self.send_change(change, snapshot).await?;
+        let response = self.send_change_with(change, snapshot, &extras).await?;
         let status = response.status();
         if status.is_server_error()
             || status == reqwest::StatusCode::ACCEPTED
@@ -237,6 +301,16 @@ impl Runpod {
         change: &Change,
         snapshot: &Snapshot,
     ) -> Result<reqwest::Response, Error> {
+        self.send_change_with(change, snapshot, &RequestExtras::default())
+            .await
+    }
+
+    pub(super) async fn send_change_with(
+        &self,
+        change: &Change,
+        snapshot: &Snapshot,
+        extras: &RequestExtras<'_>,
+    ) -> Result<reqwest::Response, Error> {
         if !change.valid_for(snapshot) {
             return Err(Error::Conflict);
         }
@@ -247,7 +321,7 @@ impl Runpod {
                 return Err(Error::Conflict);
             }
         }
-        let (method, path, body) = change.request();
+        let (method, path, body) = change.request_with(extras);
         let mut request = self
             .http
             .request(method, format!("{BASE}/{path}"))
@@ -356,6 +430,110 @@ mod tests {
         assert_eq!(body["mounts"]["network"][0]["volumeId"], "vol1");
         assert_eq!(body["templateId"], "template-1");
         assert!(body.get("image").is_none());
+    }
+
+    #[test]
+    fn profile_bodies_add_ports_and_absolute_stop_at() {
+        let data = snapshot();
+        let change = Change::Deploy {
+            offer: Offer {
+                id: "GPU-ID".into(),
+                name: "GPU".into(),
+                memory: 24,
+                location: Location {
+                    id: "DC-1".into(),
+                    name: "DC-1".into(),
+                    availability: Stock::High,
+                },
+                hourly: 1.,
+                cloud: Cloud::Secure,
+                count: 2,
+            },
+            name: "test".into(),
+            image: "template-1".into(),
+            template: true,
+            disk: 20,
+            volume: Some("vol1".into()),
+            ssh: true,
+        };
+        assert!(change.valid_for(&data));
+        let stop_at = stop_at_for_guard(Some(2)).unwrap().unwrap();
+        let parsed = chrono::DateTime::parse_from_rfc3339(&stop_at).unwrap();
+        assert_eq!(parsed.offset().local_minus_utc(), 0);
+        assert!(stop_at.ends_with('Z'));
+        assert!(parsed.with_timezone(&Utc) > Utc::now());
+        let ports = vec!["8080/http".to_string(), "22/tcp".to_string()];
+        let extras = RequestExtras {
+            ports: Some(&ports),
+            stop_at: Some(&stop_at),
+        };
+        let body = change.request_with(&extras).2.unwrap();
+        assert_eq!(body["ports"], json!(["8080/http", "22/tcp"]));
+        assert_eq!(body["stopAt"], stop_at.as_str());
+        let body = change.request().2.unwrap();
+        assert!(body.get("ports").is_none());
+        assert!(body.get("stopAt").is_none());
+        let start = Change::Pod {
+            id: "pod1".into(),
+            action: Action::Start,
+        };
+        assert_eq!(
+            start.request_with(&extras).2.unwrap(),
+            json!({"action": "start", "stopAt": stop_at.as_str()})
+        );
+        let stop = Change::Pod {
+            id: "pod1".into(),
+            action: Action::Stop,
+        };
+        assert_eq!(
+            stop.request_with(&extras).2.unwrap(),
+            json!({"action": "stop"})
+        );
+        assert_eq!(stop_at_for_guard(None).unwrap(), None);
+        for hours in [1, 8760] {
+            assert!(stop_at_for_guard(Some(hours)).unwrap().is_some());
+        }
+        for hours in [0, 8761] {
+            assert!(matches!(
+                stop_at_for_guard(Some(hours)),
+                Err(crate::runpod::start::Failure::Api(Error::Rejected))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn deploy_profile_rejects_invalid_guard_hours_before_network() {
+        let runpod = Runpod::new(crate::vault::Secret::new("test-key".into())).unwrap();
+        let data = snapshot();
+        let change = Change::Deploy {
+            offer: Offer {
+                id: "GPU-ID".into(),
+                name: "GPU".into(),
+                memory: 24,
+                location: Location {
+                    id: "DC-1".into(),
+                    name: "DC-1".into(),
+                    availability: Stock::High,
+                },
+                hourly: 1.,
+                cloud: Cloud::Secure,
+                count: 2,
+            },
+            name: "test".into(),
+            image: "template-1".into(),
+            template: true,
+            disk: 20,
+            volume: Some("vol1".into()),
+            ssh: true,
+        };
+        for hours in [0, 8761] {
+            assert!(matches!(
+                runpod
+                    .deploy_profile(&change, &data, &[], Some(hours))
+                    .await,
+                Err(crate::runpod::start::Failure::Api(Error::Rejected))
+            ));
+        }
     }
 
     #[test]

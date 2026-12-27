@@ -1,7 +1,7 @@
 //! Preserve start errors without exposing response bodies, credentials or pod environment.
 use super::{
     Error, Pod, Runpod, Snapshot, check_status,
-    operations::{Action, Change, valid_id},
+    operations::{Action, Change, RequestExtras, stop_at_for_guard, valid_id},
 };
 use serde::Deserialize;
 use std::time::Duration;
@@ -150,6 +150,36 @@ impl Runpod {
         snapshot: &Snapshot,
         retry: bool,
     ) -> Result<Pod, Failure> {
+        self.start_with(id, snapshot, retry, RequestExtras::default())
+            .await
+    }
+
+    pub async fn start_profile(
+        &self,
+        id: &str,
+        snapshot: &Snapshot,
+        guard_hours: Option<u32>,
+    ) -> Result<Pod, Failure> {
+        let stop_at = stop_at_for_guard(guard_hours)?;
+        self.start_with(
+            id,
+            snapshot,
+            false,
+            RequestExtras {
+                ports: None,
+                stop_at: stop_at.as_deref(),
+            },
+        )
+        .await
+    }
+
+    async fn start_with(
+        &self,
+        id: &str,
+        snapshot: &Snapshot,
+        retry: bool,
+        extras: RequestExtras<'_>,
+    ) -> Result<Pod, Failure> {
         let original = snapshot
             .pods
             .as_ref()
@@ -177,7 +207,7 @@ impl Runpod {
             id: id.into(),
             action: Action::Start,
         };
-        let response = self.send_change(&change, snapshot).await?;
+        let response = self.send_change_with(&change, snapshot, &extras).await?;
         let status = response.status();
         let bytes = response.bytes().await.map_err(|_| Error::UnknownOutcome)?;
         if !status.is_success() {
@@ -319,6 +349,22 @@ mod tests {
         progress.observe(&events, None);
         assert_eq!(progress.required_cuda(), Some("13.2"));
         assert!(progress.last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn start_profile_rejects_invalid_guard_hours_before_snapshot_lookup() {
+        let runpod = Runpod::new(crate::vault::Secret::new("test-key".into())).unwrap();
+        let snapshot = Snapshot {
+            pods: Ok(vec![]),
+            volumes: Ok(vec![]),
+            balance: Ok(0.),
+        };
+        for hours in [0, 8761] {
+            assert!(matches!(
+                runpod.start_profile("pod1", &snapshot, Some(hours)).await,
+                Err(Failure::Api(Error::Rejected))
+            ));
+        }
     }
 
     #[test]

@@ -111,6 +111,22 @@ fn store(
 
 type AmazonS3 = object_store::aws::AmazonS3;
 
+/// Check the source listing before allocating billable destination storage.
+/// An empty bucket is valid. A successful read does not imply write access.
+pub async fn check_volume_access(
+    datacenter: &str,
+    volume: &str,
+    account: &str,
+    secret: &Secret,
+) -> Result<(), TransferError> {
+    let source = store(datacenter, volume, account, secret)?;
+    let mut listing = source.list(None);
+    if let Some(item) = listing.next().await {
+        item.map_err(map_error)?;
+    }
+    Ok(())
+}
+
 fn map_error(error: object_store::Error) -> TransferError {
     use object_store::Error as E;
     match error {

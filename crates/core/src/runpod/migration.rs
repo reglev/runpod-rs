@@ -39,7 +39,8 @@ impl Plan {
                 && (!mounts.network.is_empty() || !mounts.global.is_empty()))
             || !mounts.external.is_empty()
             || mounts.global.len() > 1
-            || pod.cost <= 0.
+            || !pod.cost.is_finite()
+            || pod.cost < 0.
         {
             return None;
         }
@@ -116,7 +117,12 @@ impl Plan {
     }
 
     pub fn automatic(&self) -> bool {
-        !self.location.is_empty() && self.storage_known && self.disk.is_none()
+        // A stopped pod can have zero current compute cost. Explicit moves
+        // use the reviewed offer price; automatic moves need a real ceiling.
+        self.max_hourly > 0.
+            && !self.location.is_empty()
+            && self.storage_known
+            && self.disk.is_none()
     }
 
     pub fn needs_s3(&self, offer: &Offer) -> bool {
@@ -636,6 +642,45 @@ mod tests {
             body["mounts"],
             json!({"persistent":{"size":20,"path":"/workspace"}})
         );
+    }
+
+    #[test]
+    fn zero_cost_stopped_pod_is_explicit_only_and_rejects_invalid_prices() {
+        let src = source_with(|v| v["cost"] = json!(0.0));
+        let snapshot = Snapshot {
+            pods: Ok(vec![src.pod.clone()]),
+            volumes: Ok(serde_json::from_value(json!([
+                {"id":"vol1","name":"a","size":100,"type":"STANDARD","dataCenter":"EU-RO-1"},
+                {"id":"vol2","name":"b","size":100,"type":"STANDARD","dataCenter":"EU-RO-1"}
+            ]))
+            .unwrap()),
+            balance: Ok(1.),
+        };
+        let plan = Plan::available(&src.pod, &snapshot).unwrap();
+        assert_eq!(plan.max_hourly, 0.);
+        assert!(!plan.automatic());
+        let mut offer = sample_offer(&plan);
+        offer.hourly = 1.5;
+        assert!(src.request(&plan, &offer, &plan.mounts).is_ok());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let runpod = Runpod::new(crate::vault::Secret::new("test-key".into())).unwrap();
+        for invalid in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = source();
+            bad.pod.cost = invalid;
+            assert!(Plan::from_pod(&bad.pod).is_none());
+        }
+        for invalid in [-1.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad_offer = sample_offer(&plan);
+            bad_offer.hourly = invalid;
+            assert_eq!(
+                runtime
+                    .block_on(runpod.check_offer(&plan, &bad_offer))
+                    .err(),
+                Some(Error::Conflict)
+            );
+        }
     }
 
     #[test]
