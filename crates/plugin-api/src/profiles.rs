@@ -37,6 +37,43 @@ pub fn discover(root: &Path, kind: Kind) -> io::Result<Vec<Profile>> {
     Ok(profiles)
 }
 
+/// Detect the plugin kind of a project root from its profile configuration.
+///
+/// Every `conf/<id>/config.env` and the root `config.env` is classified by its
+/// engine: ComfyUI keys mean [`Kind::Comfyui`], any LLM engine means
+/// [`Kind::Llm`]. Profiles without a known engine are skipped. Returns `None`
+/// when nothing is classifiable and an `InvalidData` error when both kinds are
+/// mixed in one root.
+pub fn detect_kind(root: &Path) -> io::Result<Option<Kind>> {
+    // `Kind::Llm` is the superset: it also reads the root `config.env`.
+    let profiles = discover(root, Kind::Llm)?;
+    let mut found = None;
+    for profile in &profiles {
+        let Some(kind) = kind_of_engine(&profile.engine) else {
+            continue;
+        };
+        match found {
+            None => found = Some(kind),
+            Some(other) if other != kind => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("LLM and ComfyUI profiles are mixed in {}", root.display()),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(found)
+}
+
+fn kind_of_engine(engine: &str) -> Option<Kind> {
+    match engine {
+        "ComfyUI" => Some(Kind::Comfyui),
+        "unbekannt" => None,
+        _ => Some(Kind::Llm),
+    }
+}
+
 /// Return the profile ID selected by the project's `.active-conf`, if it matches
 /// one of the discovered profiles.
 pub fn active(root: &Path, profiles: &[Profile]) -> Option<String> {
@@ -592,6 +629,34 @@ mod tests {
         write(&root.path().join("config.env"), "VLLM_PORT=1\n");
         assert_eq!(ids(&discover(root.path(), Kind::Llm).unwrap()), ["@root"]);
         assert!(discover(root.path(), Kind::Comfyui).unwrap().is_empty());
+    }
+
+    #[test]
+    fn detects_kind_from_profile_engines() {
+        let llm = tempdir().unwrap();
+        write(&llm.path().join("conf/a/config.env"), "VLLM_PORT=1\n");
+        write(&llm.path().join("conf/b/config.env"), "STRATA_PORT=1\n");
+        write(&llm.path().join("config.env"), "LLAMACPP_PORT=1\n");
+        assert_eq!(detect_kind(llm.path()).unwrap(), Some(Kind::Llm));
+
+        let comfy = tempdir().unwrap();
+        write(
+            &comfy.path().join("conf/4090/config.env"),
+            "COMFYUI_PORT=8188\n",
+        );
+        write(&comfy.path().join("conf/odd/config.env"), "POD_NAME=x\n");
+        assert_eq!(detect_kind(comfy.path()).unwrap(), Some(Kind::Comfyui));
+
+        let unknown = tempdir().unwrap();
+        write(&unknown.path().join("conf/odd/config.env"), "POD_NAME=x\n");
+        assert_eq!(detect_kind(unknown.path()).unwrap(), None);
+        assert_eq!(detect_kind(&unknown.path().join("missing")).unwrap(), None);
+
+        let mixed = tempdir().unwrap();
+        write(&mixed.path().join("conf/a/config.env"), "VLLM_PORT=1\n");
+        write(&mixed.path().join("conf/b/config.env"), "COMFYUI_PORT=1\n");
+        let error = detect_kind(mixed.path()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

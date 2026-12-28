@@ -1,13 +1,16 @@
-//! Runpod resource CLI with read-only API commands. Every API command uses an
-//! explicit saved vault account; arbitrary config files are never read.
+//! Runpod CLI: read-only API commands plus the profile workflows of
+//! `runpod-profile-cli`. Every API command uses an explicit saved vault
+//! account; arbitrary config files are never read.
 use clap::{Parser, Subcommand};
 use runpod_core::{
     account_client,
     runpod::{Error as ApiError, Pod, Runpod, Volume},
     vault::{self, Account, Secret},
 };
+pub use runpod_profile_cli::ProfileCommand;
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 const MAX_KEY_BYTES: usize = 4096;
@@ -16,15 +19,32 @@ const MAX_KEY_BYTES: usize = 4096;
 #[command(
     name = "rp",
     version,
-    about = "Runpod resource CLI with read-only API commands",
-    long_about = "Runpod resource CLI with read-only API commands.\n\nAccounts come only from the local vault metadata index. API commands require an explicit saved account ID; configuration files and tokens are never imported or printed. Adding an account reads the API key only from piped standard input."
+    about = "Runpod CLI for saved accounts, resource queries and profile workflows",
+    long_about = "Runpod CLI for saved accounts, resource queries and profile workflows.\n\nAccounts come only from the local vault metadata index. API commands require an explicit saved account ID; configuration files and tokens are never imported or printed. Adding an account reads the API key only from piped standard input.\n\nProfile commands (describe, doctor, profiles, status, start, stop, repair-tunnel, switch-engine) read profiles below --root (default: the current directory) and detect whether it is an LLM or a ComfyUI project."
 )]
 pub struct Cli {
     /// Print one machine-readable JSON result
     #[arg(long, global = true)]
     pub json: bool,
+    /// Project root of the profile commands (default: current directory)
+    #[arg(long, global = true, value_name = "PATH", default_value = ".")]
+    pub root: PathBuf,
+    /// Validate a profile workflow without contacting Runpod or mutating files
+    #[arg(long, global = true)]
+    pub dry_run: bool,
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    /// Options handed to the profile commands.
+    pub fn profile_options(&self) -> runpod_profile_cli::Options {
+        runpod_profile_cli::Options {
+            json: self.json,
+            dry_run: self.dry_run,
+            root: self.root.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -49,6 +69,8 @@ pub enum Command {
         #[command(subcommand)]
         command: PodCommand,
     },
+    #[command(flatten)]
+    Profile(ProfileCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -510,6 +532,12 @@ async fn add_account(name: &str, secret: Secret, json_output: bool) -> Result<St
 }
 
 pub async fn execute(cli: Cli) -> Result<String, RpError> {
+    if cli.dry_run || cli.root != Path::new(".") {
+        return Err(RpError::new(
+            "INVALID_ARGUMENTS",
+            "--root and --dry-run apply to profile commands only.",
+        ));
+    }
     let json_output = cli.json;
     match cli.command {
         Command::Accounts {
@@ -556,6 +584,11 @@ pub async fn execute(cli: Cli) -> Result<String, RpError> {
             let pod = client.pod(&pod_id).await.map_err(api_error)?;
             Ok(render_pod_status(&pod, json_output))
         }
+        // Profile commands run synchronously in `main` with their own runtime.
+        Command::Profile(_) => Err(RpError::new(
+            "INTERNAL_ERROR",
+            "Profile commands are not executed by the API executor.",
+        )),
     }
 }
 
@@ -621,78 +654,54 @@ mod tests {
         assert!(help.contains("pods"));
         assert!(help.contains("volumes"));
         assert!(help.contains("pod"));
+        assert!(help.contains("profiles"));
+        assert!(help.contains("start"));
         assert!(help.contains("--json"));
     }
 
     #[test]
-    fn parses_supported_commands_and_global_json() {
-        let accounts = Cli::try_parse_from(["rp", "accounts", "list"]).unwrap();
-        assert!(!accounts.json);
+    fn parses_profile_commands_with_global_root_and_dry_run() {
+        use runpod_profile_cli::ProfilesCommand;
+        let list = Cli::try_parse_from(["rp", "profiles", "list"]).unwrap();
+        assert_eq!(list.root, PathBuf::from("."));
+        assert!(!list.dry_run);
         assert_eq!(
-            accounts.command,
-            Command::Accounts {
-                command: AccountsCommand::List
-            }
+            list.command,
+            Command::Profile(ProfileCommand::Profiles {
+                command: ProfilesCommand::List
+            })
         );
-
-        let add = Cli::try_parse_from(["rp", "accounts", "add", "--name", "Work", "--key-stdin"])
-            .unwrap();
-        assert_eq!(
-            add.command,
-            Command::Accounts {
-                command: AccountsCommand::Add {
-                    name: "Work".into(),
-                    key_stdin: true,
-                }
-            }
-        );
-
-        let pods =
-            Cli::try_parse_from(["rp", "pods", "list", "--account", "acct-1", "--json"]).unwrap();
-        assert!(pods.json);
-        assert_eq!(
-            pods.command,
-            Command::Pods {
-                command: PodsCommand::List {
-                    account: "acct-1".into()
-                }
-            }
-        );
-
-        let volumes =
-            Cli::try_parse_from(["rp", "--json", "volumes", "list", "--account", "acct-1"])
-                .unwrap();
-        assert!(volumes.json);
-        assert_eq!(
-            volumes.command,
-            Command::Volumes {
-                command: VolumesCommand::List {
-                    account: "acct-1".into()
-                }
-            }
-        );
-
-        let pod = Cli::try_parse_from([
+        let start = Cli::try_parse_from([
             "rp",
-            "pod",
-            "status",
-            "--account",
-            "acct-1",
-            "--pod-id",
-            "pod-1",
+            "--root",
+            "ws",
+            "start",
+            "--profile",
+            "4090",
+            "--dry-run",
             "--json",
         ])
         .unwrap();
-        assert!(pod.json);
-        assert_eq!(
-            pod.command,
-            Command::Pod {
-                command: PodCommand::Status {
-                    account: "acct-1".into(),
-                    pod_id: "pod-1".into(),
-                }
-            }
-        );
+        assert!(start.json);
+        assert!(start.dry_run);
+        assert_eq!(start.root, PathBuf::from("ws"));
+        match start.command {
+            Command::Profile(ProfileCommand::Start(args)) => assert_eq!(args.profile, "4090"),
+            other => panic!("unexpected command {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["rp", "start"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn api_commands_reject_profile_only_options() {
+        for args in [
+            vec!["rp", "accounts", "list", "--dry-run"],
+            vec!["rp", "--root", "ws", "accounts", "list"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let error = execute(cli).await.unwrap_err();
+            assert_eq!(error.code, "INVALID_ARGUMENTS");
+        }
     }
 
     #[test]

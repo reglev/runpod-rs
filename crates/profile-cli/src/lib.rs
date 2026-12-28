@@ -1,13 +1,18 @@
-//! Shared implementation of the native Runpod profile CLIs.
+//! Profile commands of the `rp` CLI. The plugin kind (LLM or ComfyUI) is
+//! detected from the profile configuration below `--root`, never compiled in.
 
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use runpod_plugin_api::{Kind, Profile, catalog};
-use runpod_workflows::{Action, Request, run as run_workflow, validate as validate_workflow};
+use clap::{Args, Subcommand};
+use runpod_plugin_api::{Kind, Profile, catalog, detect_kind};
+pub use runpod_workflows::tunnel_helper;
+use runpod_workflows::{
+    Action, Failure as WorkflowFailure, Request, run as run_workflow, validate as validate_workflow,
+};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const LLM_CAPABILITIES: &[&str] = &[
     "profiles.list",
@@ -37,29 +42,21 @@ fn supports_action(kind: Kind, action: Action) -> bool {
     }
 }
 
-#[derive(Debug, Parser)]
-#[command(
-    version,
-    about = "Inspect and control Runpod profile deployments",
-    disable_help_subcommand = true
-)]
-struct Cli {
+/// Global options of the host CLI that every profile command needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
     /// Print machine-readable JSON to stdout.
-    #[arg(long, global = true)]
-    json: bool,
+    pub json: bool,
     /// Validate a workflow request without contacting Runpod or mutating files.
-    #[arg(long, global = true)]
-    dry_run: bool,
+    pub dry_run: bool,
     /// Project root containing the profile configuration.
-    #[arg(long, global = true, value_name = "PATH", default_value = ".")]
-    root: PathBuf,
-    #[command(subcommand)]
-    command: Command,
+    pub root: PathBuf,
 }
 
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Describe this plugin and its capabilities.
+/// Profile subcommands, flattened into the `rp` command line.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ProfileCommand {
+    /// Describe the detected plugin and its capabilities.
     Describe,
     /// Check that the project root and profile configuration are usable.
     Doctor,
@@ -84,36 +81,43 @@ enum Command {
     Start(ActionArgs),
     /// Remove the explicitly confirmed pod; keep its network volume.
     Stop(ActionArgs),
-    /// Repair the local tunnel for an explicitly identified pod.
+    /// Repair the local tunnel for an explicitly identified pod (LLM only).
     RepairTunnel(ActionArgs),
-    /// Switch an explicitly identified pod to this profile's engine in place.
+    /// Switch an explicitly identified pod to this profile's engine in place (LLM only).
     SwitchEngine(ActionArgs),
 }
 
-#[derive(Debug, Args)]
-struct ActionArgs {
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ActionArgs {
     /// Profile ID from the catalog.
     #[arg(long, value_name = "ID")]
-    profile: String,
+    pub profile: String,
     /// Explicit saved vault account ID. Not required with --dry-run.
     #[arg(long, value_name = "ID")]
-    account: Option<String>,
+    pub account: Option<String>,
     /// Confirm the live mutation. Required unless --dry-run is used.
     #[arg(long)]
-    confirm: bool,
+    pub confirm: bool,
     /// Exact pod ID shown at confirmation. Required for stop and switch-engine;
     /// optional for start and repair-tunnel, but then --pod-name is also required.
     #[arg(long, value_name = "ID")]
-    pod_id: Option<String>,
+    pub pod_id: Option<String>,
     /// Exact pod name shown at confirmation. Required for stop and switch-engine;
     /// optional for start and repair-tunnel, but then --pod-id is also required.
     #[arg(long, value_name = "NAME")]
-    pod_name: Option<String>,
+    pub pod_name: Option<String>,
+    /// Retry start up to N more times after an explicit GPU capacity rejection
+    /// (0 = no retry). Other failures are never retried.
+    #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=1000))]
+    pub retry_loops: u32,
+    /// Seconds to wait between retries.
+    #[arg(long, value_name = "SECONDS", default_value_t = 15, value_parser = clap::value_parser!(u64).range(5..=3600))]
+    pub retry_wait: u64,
 }
 
-#[derive(Debug, Subcommand)]
-enum ProfilesCommand {
-    /// List all profiles discovered for this plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ProfilesCommand {
+    /// List all profiles discovered below the project root.
     List,
 }
 
@@ -233,39 +237,32 @@ impl CliFailure {
     }
 }
 
-fn binary_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Llm => "runpod-llm",
-        Kind::Comfyui => "runpod-comfyui",
+/// Run one profile command and return the process exit code.
+///
+/// The plugin kind is detected from the profiles below `options.root`; a root
+/// without classifiable profiles is treated as an LLM project.
+pub fn execute(command: &ProfileCommand, options: &Options) -> ExitCode {
+    let cli = options;
+    if cli.dry_run
+        && matches!(
+            command,
+            ProfileCommand::Status {
+                account: Some(_),
+                ..
+            }
+        )
+    {
+        eprintln!("error: --dry-run is not available for a live status query");
+        return ExitCode::FAILURE;
     }
-}
-
-fn parse_cli(kind: Kind) -> Cli {
-    let bin = binary_name(kind);
-    let mut command = Cli::command().name(bin).bin_name(bin);
-    if !supports_action(kind, Action::Tunnel) {
-        command = command.mut_subcommand("repair-tunnel", |sub| sub.hide(true));
-    }
-    if !supports_action(kind, Action::Switch) {
-        command = command.mut_subcommand("switch-engine", |sub| sub.hide(true));
-    }
-    let matches = match command.try_get_matches_from(std::env::args_os()) {
-        Ok(matches) => matches,
-        Err(error) => error.exit(),
+    let kind = match detect_kind(&cli.root) {
+        Ok(kind) => kind.unwrap_or(Kind::Llm),
+        Err(error) => {
+            eprintln!("error: cannot detect plugin kind: {error}");
+            return ExitCode::FAILURE;
+        }
     };
-    match Cli::from_arg_matches(&matches) {
-        Ok(cli) => cli,
-        Err(error) => error.exit(),
-    }
-}
-
-/// Run the CLI for the selected plugin kind and return the process exit code.
-pub fn run(kind: Kind) -> ExitCode {
-    if runpod_workflows::tunnel_helper() {
-        return ExitCode::SUCCESS;
-    }
-    let cli = parse_cli(kind);
-    match execute(kind, &cli) {
+    match run_command(kind, cli, command) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error}");
@@ -274,20 +271,9 @@ pub fn run(kind: Kind) -> ExitCode {
     }
 }
 
-fn execute(kind: Kind, cli: &Cli) -> Result<ExitCode, String> {
-    if cli.dry_run
-        && matches!(
-            &cli.command,
-            Command::Status {
-                account: Some(_),
-                ..
-            }
-        )
-    {
-        return Err("--dry-run is not available for a live status query".into());
-    }
-    match &cli.command {
-        Command::Describe => {
+fn run_command(kind: Kind, cli: &Options, command: &ProfileCommand) -> Result<ExitCode, String> {
+    match command {
+        ProfileCommand::Describe => {
             let describe = Describe {
                 protocol: 1,
                 plugin: kind.id(),
@@ -302,12 +288,12 @@ fn execute(kind: Kind, cli: &Cli) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor => Ok(if doctor(kind, cli)? {
+        ProfileCommand::Doctor => Ok(if doctor(kind, cli)? {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
         }),
-        Command::Profiles {
+        ProfileCommand::Profiles {
             command: ProfilesCommand::List,
         } => {
             let catalog = catalog(&cli.root, kind).map_err(|error| {
@@ -341,7 +327,7 @@ fn execute(kind: Kind, cli: &Cli) -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Status {
+        ProfileCommand::Status {
             profile,
             account,
             pod_id,
@@ -352,10 +338,10 @@ fn execute(kind: Kind, cli: &Cli) -> Result<ExitCode, String> {
                 ExitCode::FAILURE
             },
         ),
-        Command::Start(args) => Ok(workflow_command(kind, cli, Action::Start, args)),
-        Command::Stop(args) => Ok(workflow_command(kind, cli, Action::Stop, args)),
-        Command::RepairTunnel(args) => Ok(workflow_command(kind, cli, Action::Tunnel, args)),
-        Command::SwitchEngine(args) => Ok(workflow_command(kind, cli, Action::Switch, args)),
+        ProfileCommand::Start(args) => Ok(workflow_command(kind, cli, Action::Start, args)),
+        ProfileCommand::Stop(args) => Ok(workflow_command(kind, cli, Action::Stop, args)),
+        ProfileCommand::RepairTunnel(args) => Ok(workflow_command(kind, cli, Action::Tunnel, args)),
+        ProfileCommand::SwitchEngine(args) => Ok(workflow_command(kind, cli, Action::Switch, args)),
     }
 }
 
@@ -369,7 +355,7 @@ fn action_name(action: Action) -> &'static str {
     }
 }
 
-fn workflow_command(kind: Kind, cli: &Cli, action: Action, args: &ActionArgs) -> ExitCode {
+fn workflow_command(kind: Kind, cli: &Options, action: Action, args: &ActionArgs) -> ExitCode {
     let action_label = action_name(action);
     if !supports_action(kind, action) {
         let failure = CliFailure::new(
@@ -384,6 +370,13 @@ fn workflow_command(kind: Kind, cli: &Cli, action: Action, args: &ActionArgs) ->
             return report_workflow_error(kind, cli, &args.profile, action_label, &failure);
         }
     };
+    if args.retry_loops > 0 && action != Action::Start {
+        let failure = CliFailure::new(
+            "INVALID_ARGUMENTS",
+            "--retry-loops is only available for start",
+        );
+        return report_workflow_error(kind, cli, &args.profile, action_label, &failure);
+    }
 
     if !cli.dry_run {
         if !args.confirm {
@@ -466,10 +459,11 @@ fn workflow_command(kind: Kind, cli: &Cli, action: Action, args: &ActionArgs) ->
         }
     };
     let log = progress_logger(kind, cli, profile_out.clone(), action_label);
-    let outcome = match runtime.block_on(execute_live(account, request, log)) {
-        Ok(()) => Ok(()),
-        Err(failure) => Err(failure),
+    let retry = Retry {
+        loops: args.retry_loops,
+        wait: Duration::from_secs(args.retry_wait),
     };
+    let outcome = runtime.block_on(execute_live(account, request, retry, log));
     match outcome {
         Ok(()) => print_workflow_success(
             kind,
@@ -518,7 +512,7 @@ fn source_from_args(
 
 fn progress_logger(
     kind: Kind,
-    cli: &Cli,
+    cli: &Options,
     profile: String,
     action: &'static str,
 ) -> impl Fn(&str) + Send + Sync {
@@ -547,9 +541,17 @@ fn progress_logger(
     }
 }
 
+/// Retry policy for an explicit GPU capacity rejection, as in Cockpit.
+#[derive(Clone, Copy)]
+struct Retry {
+    loops: u32,
+    wait: Duration,
+}
+
 async fn execute_live(
     account: String,
     request: Request,
+    retry: Retry,
     log: impl Fn(&str) + Send + Sync,
 ) -> Result<(), CliFailure> {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -574,32 +576,57 @@ async fn execute_live(
         result.map_err(account_failure)?
     };
 
-    let run_cancel = cancel.clone();
-    let run_future = run_workflow(&client, request, run_cancel, log);
+    let mut attempt = 1;
+    loop {
+        let result = run_attempt(&client, request.clone(), &cancel, &log).await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(_) if cancel.load(Ordering::SeqCst) => return Err(CliFailure::cancelled()),
+            Err(WorkflowFailure::Capacity) if attempt <= retry.loops => {
+                log(&format!(
+                    "GPU unavailable: attempt {attempt} of {} failed, next in {}s",
+                    retry.loops + 1,
+                    retry.wait.as_secs()
+                ));
+                tokio::select! {
+                    () = tokio::time::sleep(retry.wait) => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        cancel.store(true, Ordering::SeqCst);
+                        return Err(CliFailure::cancelled());
+                    }
+                }
+                attempt += 1;
+            }
+            Err(failure) => {
+                return Err(CliFailure::new(
+                    "WORKFLOW_FAILED",
+                    sanitize_message(&format!("workflow failed: {failure}")),
+                ));
+            }
+        }
+    }
+}
+
+/// Run the workflow once; Ctrl+C sets `cancel` and the result is then a failure.
+async fn run_attempt(
+    client: &runpod_core::runpod::Runpod,
+    request: Request,
+    cancel: &Arc<AtomicBool>,
+    log: &(impl Fn(&str) + Send + Sync),
+) -> Result<(), WorkflowFailure> {
+    let run_future = run_workflow(client, request, cancel.clone(), log);
     tokio::pin!(run_future);
     let mut interrupted = false;
-    let result = loop {
+    loop {
         tokio::select! {
-            result = &mut run_future => break result,
+            result = &mut run_future => return result,
             signal = tokio::signal::ctrl_c(), if !interrupted => {
-                match signal {
-                    Ok(()) => {
-                        interrupted = true;
-                        cancel.store(true, Ordering::SeqCst);
-                    }
-                    Err(_) => interrupted = true,
+                interrupted = true;
+                if signal.is_ok() {
+                    cancel.store(true, Ordering::SeqCst);
                 }
             }
         }
-    };
-
-    match result {
-        Ok(()) => Ok(()),
-        Err(_) if interrupted || cancel.load(Ordering::SeqCst) => Err(CliFailure::cancelled()),
-        Err(failure) => Err(CliFailure::new(
-            "WORKFLOW_FAILED",
-            sanitize_message(&format!("workflow failed: {failure}")),
-        )),
     }
 }
 
@@ -638,7 +665,7 @@ fn account_failure(code: &'static str) -> CliFailure {
 
 fn print_workflow_success(
     kind: Kind,
-    cli: &Cli,
+    cli: &Options,
     profile: &str,
     action: &'static str,
     account: Option<&str>,
@@ -687,7 +714,7 @@ fn print_workflow_success(
 
 fn report_workflow_error(
     kind: Kind,
-    cli: &Cli,
+    cli: &Options,
     profile: &str,
     action: &'static str,
     failure: &CliFailure,
@@ -771,7 +798,7 @@ fn redact_word(word: &str) -> String {
 
 fn status(
     kind: Kind,
-    cli: &Cli,
+    cli: &Options,
     profile_id: &str,
     account: Option<&str>,
     pod_id: Option<&str>,
@@ -865,7 +892,7 @@ fn fetch_pod(account: &str, pod_id: &str) -> Result<runpod_core::runpod::Pod, St
         .map_err(|error| format!("pod lookup failed: {error}"))
 }
 
-fn doctor(kind: Kind, cli: &Cli) -> Result<bool, String> {
+fn doctor(kind: Kind, cli: &Options) -> Result<bool, String> {
     let root = cli.root.display().to_string();
     let mut issues = Vec::new();
     let mut profiles = 0usize;

@@ -3,7 +3,7 @@ name = "rp"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Runpod resource CLI with read-only API commands"
+description = "Runpod CLI for saved accounts, resource queries and profile workflows"
 publish = false
 
 [[bin]]
@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 runpod-core = { path = "../core" }
+runpod-profile-cli = { path = "../profile-cli" }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt"] }
 zeroize = "1"
