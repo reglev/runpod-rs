@@ -2,6 +2,7 @@
 name = "runpod-profile-cli"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 rust-version = "1.95"
 description = "Profile commands of the rp CLI for LLM and ComfyUI workspaces"
 publish = false

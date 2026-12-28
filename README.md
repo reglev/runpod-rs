@@ -232,3 +232,7 @@ runs `gitleaks` over the staged changes (required; install it from the
 [gitleaks releases](https://github.com/gitleaks/gitleaks/releases)) and
 checks formatting. `pre-push` scans the pushed commits and runs the slow CI
 checks. Both can be bypassed deliberately with `--no-verify`.
+
+## License
+
+[MIT](LICENSE).
