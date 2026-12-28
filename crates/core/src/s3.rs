@@ -3,7 +3,7 @@
 use crate::vault::Secret;
 use futures_util::StreamExt;
 use object_store::{
-    ClientOptions, ObjectStore, PutMode, PutOptions, PutPayload, WriteMultipart,
+    ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, WriteMultipart,
     aws::AmazonS3Builder, path::Path as ObjectPath,
 };
 use sha2::{Digest, Sha256};
@@ -130,7 +130,7 @@ pub async fn check_volume_access(
 fn map_error(error: object_store::Error) -> TransferError {
     use object_store::Error as E;
     match error {
-        E::Unauthenticated { .. } | E::PermissionDenied { .. } | E::NotImplemented => {
+        E::Unauthenticated { .. } | E::PermissionDenied { .. } | E::NotImplemented { .. } => {
             TransferError::Auth
         }
         E::AlreadyExists { .. } | E::Precondition { .. } => TransferError::Conflict,
@@ -411,8 +411,8 @@ mod tests {
     use futures_util::StreamExt;
     use futures_util::stream::BoxStream;
     use object_store::{
-        GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions, PutResult,
-        memory::InMemory,
+        CopyOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions,
+        PutResult, memory::InMemory,
     };
     use std::sync::atomic::AtomicUsize;
 
@@ -530,8 +530,11 @@ mod tests {
             Ok(result)
         }
 
-        async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
-            self.inner.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
         }
 
         fn list(
@@ -577,16 +580,13 @@ mod tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(
+        async fn copy_opts(
             &self,
             from: &ObjectPath,
             to: &ObjectPath,
+            options: CopyOptions,
         ) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
+            self.inner.copy_opts(from, to, options).await
         }
     }
 

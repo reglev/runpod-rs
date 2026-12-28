@@ -2,12 +2,12 @@
 name = "runpod-core"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 
 [dependencies]
 chrono = "0.4"
 dirs = "6"
-object_store = { version = "0.12", default-features = false, features = ["aws", "tls-webpki-roots"] }
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 futures-util = "0.3"
 sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
