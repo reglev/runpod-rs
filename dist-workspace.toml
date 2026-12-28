@@ -17,3 +17,9 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+
+# The macos-15 (arm64) runners were not assigned in three attempts for v0.1.0
+# and GitHub cancelled the job. Build aarch64-apple-darwin on the Intel runner
+# instead; Rust cross-compiles it there with the same Apple SDK.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15-intel"
