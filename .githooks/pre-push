@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Pre-push: second line of defence and the slow checks the CI would fail on.
+#   1. gitleaks over every commit that is about to be pushed
+#   2. cargo clippy -D warnings, cargo test
+#
+# Activate:  tools/install-git-hooks.sh
+# Bypass:    git push --no-verify
+set -uo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT" || exit 1
+
+ZERO="0000000000000000000000000000000000000000"
+RANGES=()
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  [ -n "${local_sha:-}" ] && [ "$local_sha" != "$ZERO" ] || continue
+  if [ "${remote_sha:-$ZERO}" = "$ZERO" ]; then
+    RANGES+=("$local_sha --not --remotes=origin")
+  else
+    RANGES+=("$remote_sha..$local_sha")
+  fi
+done
+if [ "${#RANGES[@]}" -eq 0 ]; then
+  exit 0 # only deletions, nothing new to check
+fi
+
+FAILED=()
+LOG="$(mktemp)"
+trap 'rm -f "$LOG"' EXIT
+
+run_check() { # run_check <label> <command...>
+  local label="$1"
+  shift
+  printf '  %-24s' "$label"
+  if "$@" >"$LOG" 2>&1; then
+    printf 'ok\n'
+  else
+    printf 'FAILED\n'
+    sed 's/^/    /' "$LOG"
+    FAILED+=("$label")
+  fi
+}
+
+echo "==> pre-push: local checks (bypass: git push --no-verify)"
+
+if command -v gitleaks >/dev/null 2>&1; then
+  for range in "${RANGES[@]}"; do
+    run_check "Secrets ($range)" gitleaks git . --log-opts="$range" \
+      --config .gitleaks.toml --redact --no-banner --exit-code 1
+  done
+else
+  printf '  %-24sFAILED (gitleaks not installed)\n' "Secrets (gitleaks)"
+  FAILED+=("Secrets (gitleaks)")
+fi
+
+run_check "Format (cargo fmt)" cargo fmt --all -- --check
+run_check "Lint (cargo clippy)" cargo clippy --locked --workspace --all-targets -- -D warnings
+run_check "Tests (cargo test)" cargo test --locked --workspace
+
+if [ "${#FAILED[@]}" -gt 0 ]; then
+  echo
+  echo "Push aborted: ${FAILED[*]}" >&2
+  echo "Fix it, or bypass deliberately with 'git push --no-verify'." >&2
+  exit 1
+fi
+
+echo "==> pre-push: clean."

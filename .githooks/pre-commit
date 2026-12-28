@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Pre-commit: blocks a commit before anything enters the history.
+#   1. secret-like files in the index (.env, private keys, local state)
+#   2. gitleaks on the staged changes (required, not optional)
+#   3. cheap format/doc checks
+# The CI runs the same scans, but a leak found there is already published.
+#
+# Activate:  tools/install-git-hooks.sh
+# Bypass:    git commit --no-verify   (think twice)
+set -uo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT" || exit 1
+
+FAILED=()
+LOG="$(mktemp)"
+trap 'rm -f "$LOG"' EXIT
+
+run_check() { # run_check <label> <command...>
+  local label="$1"
+  shift
+  printf '  %-24s' "$label"
+  if "$@" >"$LOG" 2>&1; then
+    printf 'ok\n'
+  else
+    printf 'FAILED\n'
+    sed 's/^/    /' "$LOG"
+    FAILED+=("$label")
+  fi
+}
+
+echo "==> pre-commit: local checks (bypass: git commit --no-verify)"
+
+# 1. File names that must never be committed, whatever they contain.
+forbidden='(^|/)(\.env(\..+)?|\.active-conf|id_(rsa|ed25519|ecdsa|dsa)|[^/]+\.(pem|p12|pfx|key|keystore|jks))$|(^|/)\.tunnel/'
+staged="$(git diff --cached --name-only --diff-filter=ACMR)"
+printf '  %-24s' "Secret-like files"
+bad="$(printf '%s\n' "$staged" | grep -E "$forbidden" || true)"
+if [ -n "$bad" ]; then
+  printf 'FAILED\n'
+  printf '    %s\n' "$bad"
+  FAILED+=("Secret-like files")
+else
+  printf 'ok\n'
+fi
+
+# 2. Secrets in the staged changes. Required: a missing scanner fails the commit.
+if command -v gitleaks >/dev/null 2>&1; then
+  run_check "Secrets (gitleaks)" gitleaks git . --pre-commit --staged \
+    --config .gitleaks.toml --redact --no-banner --exit-code 1
+else
+  printf '  %-24sFAILED (gitleaks not installed)\n' "Secrets (gitleaks)"
+  echo "    Install it from https://github.com/gitleaks/gitleaks/releases into your PATH."
+  FAILED+=("Secrets (gitleaks)")
+fi
+
+if command -v cargo >/dev/null 2>&1; then
+  run_check "Format (cargo fmt)" cargo fmt --all -- --check
+fi
+
+if [ "${#FAILED[@]}" -gt 0 ]; then
+  echo
+  echo "Commit aborted: ${FAILED[*]}" >&2
+  echo "Fix it, or bypass deliberately with 'git commit --no-verify'." >&2
+  exit 1
+fi
+
+echo "==> pre-commit: clean."

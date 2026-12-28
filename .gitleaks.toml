@@ -1,0 +1,16 @@
+# gitleaks: default rules plus allowlists for documented placeholders.
+#
+# Real tokens or keys never belong in the repository, not even in *.md.
+# Allowed are placeholders such as HF_TOKEN="...", API_KEY=<your-key>,
+# TOKEN=$HF_TOKEN or apikey: not-needed.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Placeholders in documentation and examples"
+regexTarget = "match"
+regexes = [
+  '''(?i)(not[-_]needed|change[-_]?me|placeholder|example|dummy|sample|redacted|your|xxx+)''',
+  '''^(?:\$|\.\.\.|…|<.*>|\{\{.*\}\}|\*+|-+)$''',
+]
+paths = ['''(?i)\.md$''']
