@@ -6,7 +6,7 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 chrono = "0.4"
 runpod-core = { path = "../core" }
 runpod-plugin-api = { path = "../plugin-api" }
