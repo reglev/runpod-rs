@@ -12,6 +12,10 @@ set -uo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT" || exit 1
 
+# Prefer the rustup toolchain over a distribution cargo that is too old for
+# edition 2024 (GUI commit tools and cron shells often lack it in PATH).
+[ -d "$HOME/.cargo/bin" ] && PATH="$HOME/.cargo/bin:$PATH"
+
 FAILED=()
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT

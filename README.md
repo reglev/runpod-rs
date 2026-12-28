@@ -22,8 +22,6 @@ choice; this repository is not a full replacement for it.
 
 ## Requirements
 
-- **Private repository:** Git with HTTPS access to
-  `https://github.com/reglev/runpod-rs` (for example via `gh auth login`).
 - **Host:** Rust stable (1.95 or newer) with Cargo for the build; Linux, macOS
   and Windows are supported. Saved accounts need an OS keychain (Linux:
   unlocked Secret Service, macOS: Keychain, Windows: Credential Manager).
