@@ -4,6 +4,8 @@ use std::{io, path::Path};
 
 mod profiles;
 
+pub use profiles::detect_kind;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Llm,

@@ -1824,6 +1824,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "runpod-core",
+ "runpod-profile-cli",
  "serde_json",
  "tokio",
  "zeroize",
