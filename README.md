@@ -22,9 +22,10 @@ choice; this repository is not a full replacement for it.
 
 ## Requirements
 
-- **Host:** Rust stable (1.95 or newer) with Cargo for the build; Linux, macOS
-  and Windows are supported. Saved accounts need an OS keychain (Linux:
-  unlocked Secret Service, macOS: Keychain, Windows: Credential Manager).
+- **Host:** Linux (x86-64), macOS (Apple Silicon and Intel) or Windows
+  (x86-64). Building from source needs Rust stable 1.95 or newer. Saved
+  accounts need an OS keychain (Linux: unlocked Secret Service such as GNOME
+  Keyring or KWallet, macOS: Keychain, Windows: Credential Manager).
 - **Native profile workflows:** OpenSSH (`ssh`) must be in `PATH`; a matching
   SSH key is used. Locally **no Bash scripts, `jq`, `curl` or `runpodctl`**
   are needed. Setup commands run with Bash inside the remote Linux container.
@@ -34,7 +35,36 @@ choice; this repository is not a full replacement for it.
   additionally needs the tools and permissions described in the Cockpit
   handbook.
 
-## Quick start
+## Install `rp`
+
+Prebuilt binaries for Linux, macOS and Windows are attached to every
+[GitHub release](https://github.com/reglev/runpod-rs/releases/latest). The
+installer scripts download the archive for your platform, verify its checksum
+and put `rp` into `~/.cargo/bin` (no Rust toolchain needed):
+
+```bash
+# Linux and macOS
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/reglev/runpod-rs/releases/latest/download/rp-installer.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/reglev/runpod-rs/releases/latest/download/rp-installer.ps1 | iex"
+```
+
+Prefer a manual install? Download `rp-<target>.tar.xz` (or `.zip` on Windows)
+from the release page, compare it with `sha256.sum`, unpack it and put `rp`
+(`rp.exe`) into a folder in your `PATH`. `rp --version` shows what you have.
+
+**Unsigned binaries.** The releases are not code-signed. macOS Gatekeeper
+blocks the first start of a downloaded binary: allow it under System Settings
+> Privacy & Security, or remove the quarantine flag with
+`xattr -d com.apple.quarantine ~/.cargo/bin/rp`. Windows SmartScreen shows
+"Windows protected your PC" for a new publisher; choose "More info" > "Run
+anyway". The installer scripts avoid both dialogs because they download the
+archive without the browser's quarantine mark.
+
+### Build from source
 
 ```bash
 git clone https://github.com/reglev/runpod-rs.git
@@ -44,7 +74,9 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-`cargo install --locked --path crates/rp` puts `rp` into `~/.cargo/bin`.
+`cargo install --locked --path crates/rp` puts `rp` into `~/.cargo/bin`;
+`cargo install --locked --git https://github.com/reglev/runpod-rs.git rp`
+does the same without a clone.
 
 ## Profiles: `rp` in an LLM or ComfyUI workspace
 
@@ -165,6 +197,24 @@ kept; shell code is never executed. The v1 JSON schema of `profiles list
   Details and cost notes are in the
   [Cockpit handbook](https://github.com/reglev/runpod-cockpit/blob/main/docs/HANDBOOK.md).
 - Planned steps and limits: [Cockpit roadmap](https://github.com/reglev/runpod-cockpit/blob/main/ROADMAP.md).
+
+## Releases
+
+Releases are built by [dist](https://axodotdev.github.io/cargo-dist) in
+`.github/workflows/release.yml` (configuration in `dist-workspace.toml` and
+`crates/rp/Cargo.toml`). Publishing a version:
+
+1. Set `version` in `crates/rp/Cargo.toml`, run `cargo check` and commit
+   `Cargo.lock` with it.
+2. Tag the reviewed commit on `main` and push the tag:
+   `git tag -a v0.1.0 -m 'rp v0.1.0' && git push origin v0.1.0`.
+3. The workflow builds the four platform archives, the installer scripts and
+   `sha256.sum`, and attaches them to the GitHub release. A pre-release suffix
+   (`v0.2.0-rc.1`) marks the release as pre-release.
+
+Never move or overwrite a published tag; fixes get a new version. `dist plan`
+shows locally what a tag would release, `dist build` builds the archive for the
+host platform into `target/distrib/`.
 
 ## Contributing: local checks and secret scanning
 
